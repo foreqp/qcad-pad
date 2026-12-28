@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="QCAD Pad">
+  <meta name="theme-color" content="#0f172a">
+  <title>QCAD Pad v7.0</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body class="theme-dark">
+  <!-- Isolated Error Trap: runs even if a module fails to parse -->
+  <div id="errorBanner" class="error-banner hidden">
+    <span id="errorText"></span>
+    <button id="errorClose" type="button">✕</button>
+  </div>
+  <script>
+    (function () {
+      function showErr(msg) {
+        var b = document.getElementById('errorBanner');
+        var t = document.getElementById('errorText');
+        if (b && t) {
+          t.textContent = msg;
+          b.classList.remove('hidden');
+        }
+      }
+      window.addEventListener('error', function (e) {
+        var src = e.filename ? e.filename.split('/').pop() : 'script';
+        showErr('JS Error (' + src + ':' + (e.lineno || 0) + '): ' + (e.message || e));
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        showErr('Async Error: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+      });
+      document.addEventListener('DOMContentLoaded', function () {
+        var c = document.getElementById('errorClose');
+        if (c) c.onclick = function () { document.getElementById('errorBanner').classList.add('hidden'); };
+      });
+    })();
+  </script>
+
+  <div id="app">
+    <!-- TOP BAR -->
+    <header id="topbar">
+      <div class="tb-group">
+        <span class="brand">QCAD<small>v7</small></span>
+        <button id="btnUndo" class="tb-btn" title="Undo">↶</button>
+        <button id="btnRedo" class="tb-btn" title="Redo">↷</button>
+        <button id="btnZoomFit" class="tb-btn" title="Zoom Fit">⊡</button>
+      </div>
+      <div class="tb-group">
+        <button id="btnLayers" class="tb-btn" data-i18n="layers">Слои</button>
+        <button id="btnSnaps" class="tb-btn active" data-i18n="snaps">Привязки</button>
+        <button id="btnSettings" class="tb-btn" title="Settings">⚙️</button>
+      </div>
+      <div class="tb-group">
+        <button id="btnSaveQpad" class="tb-btn accent" data-i18n="saveQpad">.qpad ↓</button>
+        <button id="btnLoadQpad" class="tb-btn" data-i18n="loadQpad">.qpad ↑</button>
+        <button id="btnExportDxf" class="tb-btn" data-i18n="exportDxf">DXF ↓</button>
+        <button id="btnImportDxf" class="tb-btn" data-i18n="importDxf">DXF ↑</button>
+        <button id="btnNew" class="tb-btn danger" data-i18n="newDoc">Новый</button>
+        <button id="btnLang" class="tb-btn lang-btn">RU</button>
+      </div>
+    </header>
+
+    <!-- DYNAMIC OPTIONS BAR -->
+    <div id="optbar">
+      <div id="optContent" class="opt-content"></div>
+    </div>
+
+    <!-- MAIN WORKSPACE -->
+    <div id="main">
+      <!-- LEFT TOOL MATRIX -->
+      <aside id="toolbar">
+        <div class="tool-grid" id="toolGrid"></div>
+      </aside>
+
+      <!-- TWO-LAYER CANVAS VIEWPORT -->
+      <div id="viewport">
+        <canvas id="baseCanvas"></canvas>
+        <canvas id="overlayCanvas"></canvas>
+
+        <!-- FLOATING LEFT-THUMB QUICK ACTIONS -->
+        <div id="quickLeft">
+          <button id="btnEsc" class="q-btn" title="Esc / Cancel">Esc</button>
+          <button id="btnNum" class="q-btn" title="Numpad">123</button>
+          <button id="btnRZ" class="q-btn rz-btn" title="Relative Zero">RZ</button>
+        </div>
+
+        <!-- FLOATING LAYERS PANEL -->
+        <div id="panelLayers" class="float-panel hidden">
+          <div class="fp-head">
+            <span data-i18n="layers">Слои</span>
+            <div>
+              <button id="btnAddLayer" class="mini-btn">+ </button>
+              <button class="fp-close" data-close="panelLayers">✕</button>
+            </div>
+          </div>
+          <div id="layersList" class="fp-body"></div>
+        </div>
+
+        <!-- FLOATING SNAPS PANEL -->
+        <div id="panelSnaps" class="float-panel hidden">
+          <div class="fp-head">
+            <span data-i18n="snaps">Привязки</span>
+            <button class="fp-close" data-close="panelSnaps">✕</button>
+          </div>
+          <div id="snapsList" class="fp-body"></div>
+        </div>
+
+        <!-- FLOATING SETTINGS PANEL -->
+        <div id="panelSettings" class="float-panel hidden">
+          <div class="fp-head">
+            <span data-i18n="settings">Настройки</span>
+            <button class="fp-close" data-close="panelSettings">✕</button>
+          </div>
+          <div id="settingsBody" class="fp-body"></div>
+        </div>
+
+        <!-- FLOATING NUMPAD -->
+        <div id="numpad" class="numpad hidden">
+          <div class="np-head" id="numpadDrag">
+            <span id="npTitle">Ввод (mm / @dx,dy / &lt;deg)</span>
+            <button id="npClose" class="fp-close">✕</button>
+          </div>
+          <input id="npInput" type="text" readonly placeholder="0">
+          <div class="np-grid">
+            <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button><button data-k="BS">⌫</button>
+            <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button><button data-k="@">@</button>
+            <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button><button data-k=",">,</button>
+            <button data-k="0">0</button><button data-k=".">.</button><button data-k="-">-</button><button data-k="<">&lt;</button>
+            <button data-k="CLR" class="np-span2">C</button><button data-k="OK" class="np-span2 np-ok">OK</button>
+          </div>
+        </div>
+
+        <!-- TOAST -->
+        <div id="toast" class="toast hidden"></div>
+      </div>
+    </div>
+
+    <!-- BOTTOM STATUS BAR -->
+    <footer id="statusbar">
+      <div id="statusPrompt" class="st-prompt">Готов</div>
+      <div id="statusCoords" class="st-coords">X: 0.0  Y: 0.0</div>
+    </footer>
+  </div>
+
+  <!-- CONFIRM MODAL -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal-box">
+      <div id="modalMsg" class="modal-msg"></div>
+      <div class="modal-actions">
+        <button id="modalCancel" class="tb-btn">Отмена</button>
+        <button id="modalOk" class="tb-btn danger">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- HIDDEN FILE INPUTS -->
+  <input id="fileDxfInput" type="file" accept=".dxf,.DXF" class="hidden">
+  <input id="fileQpadInput" type="file" accept=".qpad,.json" class="hidden">
+
+  <!-- MODULAR SCRIPTS (FLAT STRUCTURE FOR IPAD GITHUB UPLOAD) -->
+  <script src="./core.js"></script>
+  <script src="./geom.js"></script>
+  <script src="./render.js"></script>
+  <script src="./dxf.js"></script>
+  <script src="./tools.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function () {});
+      });
+    }
+  </script>
+</body>
+</html>
