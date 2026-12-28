@@ -77,9 +77,7 @@
     }
     pair(0, 'ENDSEC');
     pair(0, 'EOF');
-    return out.join('
-') + '
-';
+    return out.join('\n') + '\n';
   };
 
   DXF.download = function () {
@@ -95,11 +93,7 @@
   };
 
   DXF.parseText = function (text) {
-    var lines = text.replace(/
-/g, '
-').replace(//g, '
-').split('
-');
+    var lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
     var ents = [];
     var inEntities = false;
     var cur = null;
