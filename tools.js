@@ -4,11 +4,21 @@
   var QCAD = (window.QCAD = window.QCAD || {});
   var G = QCAD.G;
 
-  var TOOL_ORDER = [
-    'select', 'line', 'polyline', 'rect', 'circle', 'arc',
-    'trim', 'trimBoth', 'offset', 'extend', 'fillet', 'divide',
-    'join', 'move', 'rotate', 'mirror', 'dim', 'measure', 'del'
+  var TOOL_GROUPS = [
+    { id: 'select', type: 'single', tool: 'select' },
+    { id: 'draw', type: 'folder', ru: 'Черч.', en: 'Draw', tools: ['line', 'polyline', 'rect', 'circle', 'arc'] },
+    { id: 'edit', type: 'folder', ru: 'Прав.', en: 'Edit', tools: ['trim', 'trimBoth', 'offset', 'extend', 'fillet', 'divide', 'join'] },
+    { id: 'transform', type: 'folder', ru: 'Тран.', en: 'Xform', tools: ['move', 'rotate', 'mirror'] },
+    { id: 'measure', type: 'folder', ru: 'Разм.', en: 'Dim', tools: ['dim', 'measure'] },
+    { id: 'del', type: 'single', tool: 'del' }
   ];
+  var lastToolInGroup = {
+    draw: 'line',
+    edit: 'trim',
+    transform: 'move',
+    measure: 'dim'
+  };
+  var openFolderId = null;
 
   // Active tool step state
   var stepPts = [];
@@ -33,7 +43,46 @@
   var pendingTouchClick = null;
   var aimingPoint = false;
   var aimingRawW = null;
+  var aimingLastPt = null;
+  var aimingLastSnap = null;
   var AIM_TOOLS = { line: 1, polyline: 1, rect: 1, circle: 1, arc: 1, dim: 1, measure: 1, move: 1, rotate: 1, mirror: 1 };
+
+  function pruneStalePointers() {
+    var now = Date.now();
+    pointers.forEach(function (val, key) {
+      if (!val || now - (val.ts || 0) > 2500) pointers.delete(key);
+    });
+  }
+
+  function forceResetPointers() {
+    pointers.clear();
+    gestureActive = false;
+    gestureStartDist = 0;
+    gestureStartScale = (QCAD.state.view && isFinite(QCAD.state.view.scale)) ? QCAD.state.view.scale : 0.25;
+    gestureStartMid = null;
+    gestureStartView = null;
+    tapFingerCount = 0;
+    tapStartTime = 0;
+    tapMoved = false;
+    pendingTouchClick = null;
+    aimingPoint = false;
+    aimingRawW = null;
+    aimingLastPt = null;
+    aimingLastSnap = null;
+    draggingGrip = null;
+    marqueeStart = null;
+    liveOffsetDragged = false;
+    liveTrimPreview = null;
+    if (QCAD.overlayState) {
+      QCAD.overlayState.aiming = false;
+      QCAD.overlayState.marquee = null;
+      QCAD.overlayState.trimCut = null;
+      QCAD.overlayState.ghosts = [];
+      QCAD.overlayState.polarLine = null;
+    }
+    if (QCAD.renderOverlay) QCAD.renderOverlay();
+  }
+  QCAD.resetInputState = forceResetPointers;
 
   function resetGestureAnchor() {
     var pts = Array.from(pointers.values());
@@ -111,12 +160,34 @@
     liveTrimPreview = null;
     aimingPoint = false;
     aimingRawW = null;
+    aimingLastPt = null;
+    aimingLastSnap = null;
     clearOverlayDraft();
     updatePrompt();
     QCAD.renderOverlay();
   }
 
+  function findGroupForTool(id) {
+    for (var i = 0; i < TOOL_GROUPS.length; i++) {
+      var g = TOOL_GROUPS[i];
+      if (g.type === 'folder' && g.tools.indexOf(id) !== -1) return g.id;
+    }
+    return null;
+  }
+
+  function closeToolFlyout() {
+    openFolderId = null;
+    var fl = document.getElementById('toolFlyout');
+    if (fl) fl.classList.add('hidden');
+    document.querySelectorAll('.folder-btn.open').forEach(function (el) {
+      el.classList.remove('open');
+    });
+  }
+
   function setTool(id) {
+    closeToolFlyout();
+    var grp = findGroupForTool(id);
+    if (grp) lastToolInGroup[grp] = id;
     if (id === 'del' && QCAD.state.selected.length) {
       deleteSelected();
       return;
@@ -208,26 +279,69 @@
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
+  function resolveAimPoint(rawW, refPt) {
+    var pt = resolvePoint(rawW, refPt);
+    var sn = QCAD.overlayState.snap;
+    var now = Date.now();
+    // Stabilize corner snaps (end/inter) against micro-slip when lifting Apple Pencil
+    if (sn && (sn.type === 'end' || sn.type === 'inter')) {
+      var sp = QCAD.w2s(rawW.x, rawW.y);
+      aimingLastSnap = { x: sn.x, y: sn.y, type: sn.type, sx: sp.x, sy: sp.y, ts: now };
+      aimingLastPt = { x: sn.x, y: sn.y };
+      return aimingLastPt;
+    }
+    if (aimingLastSnap && now - aimingLastSnap.ts < 180) {
+      var curS = QCAD.w2s(rawW.x, rawW.y);
+      if (Math.hypot(curS.x - aimingLastSnap.sx, curS.y - aimingLastSnap.sy) <= 11) {
+        QCAD.overlayState.snap = { x: aimingLastSnap.x, y: aimingLastSnap.y, type: aimingLastSnap.type };
+        QCAD.overlayState.polarLine = null;
+        aimingLastPt = { x: aimingLastSnap.x, y: aimingLastSnap.y };
+        return aimingLastPt;
+      }
+    }
+    aimingLastPt = { x: pt.x, y: pt.y };
+    return aimingLastPt;
+  }
+
   function onPointerDown(e) {
     if (e.button === 2) { resetToolState(); return; }
-    if (QCAD.state.settings.pencilOnly && e.pointerType === 'touch' && pointers.size === 0) {
-      // Allow 1-finger pan in Apple Pencil mode
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    closeToolFlyout();
+    pruneStalePointers();
+
+    var now = Date.now();
+    var pType = e.pointerType || 'mouse';
+
+    // Apple Pencil mode: ignore stray palm touches while pen is actively drawing,
+    // and cleanly separate 1-finger touch pan from pen drafting.
+    if (QCAD.state.settings.pencilOnly && pType === 'touch') {
+      if (aimingPoint || draggingGrip) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: 'touch', ts: now });
       gestureActive = true;
-      gestureStartMid = { x: e.clientX, y: e.clientY };
-      gestureStartView = QCAD.clone(QCAD.state.view);
-      gestureStartDist = 0;
+      resetGestureAnchor();
+      if (pointers.size === 1) {
+        tapFingerCount = 1;
+        tapStartTime = now;
+        tapMoved = false;
+      } else {
+        tapFingerCount = Math.max(tapFingerCount, pointers.size);
+      }
       return;
     }
 
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    // If Apple Pencil touches down while a stale/active touch pan existed, hand off cleanly to pen
+    if (pType === 'pen' && gestureActive && QCAD.state.settings.pencilOnly) {
+      forceResetPointers();
+    }
+
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: pType, ts: now });
 
     if (pointers.size >= 2) {
-      // Enter pinch-zoom/pan immediately and cancel any half-started drag/tap
       gestureActive = true;
       pendingTouchClick = null;
       aimingPoint = false;
       aimingRawW = null;
+      aimingLastPt = null;
+      aimingLastSnap = null;
       QCAD.overlayState.aiming = false;
       draggingGrip = null;
       marqueeStart = null;
@@ -237,21 +351,24 @@
       QCAD.overlayState.trimCut = null;
       resetGestureAnchor();
       tapFingerCount = Math.max(tapFingerCount, pointers.size);
-      if (!tapStartTime) tapStartTime = Date.now();
+      if (!tapStartTime) tapStartTime = now;
       tapMoved = false;
       QCAD.renderOverlay();
       return;
     }
 
     tapFingerCount = 1;
-    tapStartTime = Date.now();
+    tapStartTime = now;
     tapMoved = false;
 
     var sPos = getCanvasPos(e);
     var rawW = QCAD.s2w(sPos.x, sPos.y);
+    if (!isFinite(rawW.x) || !isFinite(rawW.y)) {
+      if (QCAD.sanitizeView) QCAD.sanitizeView();
+      return;
+    }
     var tool = QCAD.state.tool;
 
-    // Live press-drag-release for Trim (D2)
     if (tool === 'trim') {
       var hitT = G.hitTest(rawW, worldTol());
       if (hitT) {
@@ -262,7 +379,6 @@
       return;
     }
 
-    // Live press-drag-release for Offset (OF)
     if (tool === 'offset') {
       if (!liveOffsetEnt) {
         var hitO = G.hitTest(rawW, worldTol());
@@ -273,7 +389,6 @@
           QCAD.renderOverlay();
         }
       } else {
-        // 2-tap mode: apply offset to clicked side
         applyOffsetToSide(liveOffsetEnt, rawW);
         liveOffsetEnt = null;
         QCAD.overlayState.hoverId = null;
@@ -283,7 +398,6 @@
       return;
     }
 
-    // Select: check grips first, then entity hit, then marquee
     if (tool === 'select') {
       var tol = worldTol();
       for (var i = 0; i < QCAD.state.selected.length; i++) {
@@ -301,21 +415,20 @@
       return;
     }
 
-    // Point-placement tools on Apple Pencil / touch: aim while holding, commit point on release
-    if ((e.pointerType === 'pen' || e.pointerType === 'touch') && AIM_TOOLS[tool]) {
+    if ((pType === 'pen' || pType === 'touch') && AIM_TOOLS[tool]) {
       aimingPoint = true;
       aimingRawW = { x: rawW.x, y: rawW.y };
+      aimingLastSnap = null;
       QCAD.overlayState.aiming = true;
       var refA = stepPts.length ? stepPts[stepPts.length - 1] : null;
-      var ptA = resolvePoint(rawW, refA);
+      var ptA = resolveAimPoint(rawW, refA);
       QCAD.overlayState.cursorW = ptA;
       updateDraftPreview(ptA);
       QCAD.renderOverlay();
       return;
     }
 
-    // Other click tools (trimBoth, extend, fillet, divide, join, del): defer finger touch so 2-finger zoom never drops stray taps
-    if (e.pointerType === 'touch') {
+    if (pType === 'touch') {
       pendingTouchClick = { x: rawW.x, y: rawW.y };
     } else {
       handleToolClick(rawW);
@@ -323,25 +436,40 @@
   }
 
   function onPointerMove(e) {
+    var now = Date.now();
     if (pointers.has(e.pointerId)) {
       var prev = pointers.get(e.pointerId);
       if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) > 8) tapMoved = true;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: prev.type });
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: prev.type, ts: now });
     }
 
     if (gestureActive) {
+      if (!gestureStartView || !gestureStartMid) {
+        resetGestureAnchor();
+        return;
+      }
       var pts = Array.from(pointers.values());
       if (pts.length === 1 && QCAD.state.settings.pencilOnly) {
-        var dx1 = (pts[0].x - gestureStartMid.x) / gestureStartView.scale;
-        var dy1 = -(pts[0].y - gestureStartMid.y) / gestureStartView.scale;
-        QCAD.state.view.ox = gestureStartView.ox + dx1;
-        QCAD.state.view.oy = gestureStartView.oy + dy1;
-        QCAD.renderBase(); QCAD.renderOverlay();
+        var dx1 = (pts[0].x - gestureStartMid.x) / Math.max(0.005, gestureStartView.scale);
+        var dy1 = -(pts[0].y - gestureStartMid.y) / Math.max(0.005, gestureStartView.scale);
+        var nx = gestureStartView.ox + dx1;
+        var ny = gestureStartView.oy + dy1;
+        if (isFinite(nx) && isFinite(ny)) {
+          QCAD.state.view.ox = nx;
+          QCAD.state.view.oy = ny;
+          QCAD.renderBase(); QCAD.renderOverlay();
+        }
       } else if (pts.length >= 2) {
-        var curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        var curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        // Guard against divide-by-zero when transitioning from 1-finger pan to 2-finger pinch
+        if (gestureStartDist <= 12 || curDist <= 4) {
+          resetGestureAnchor();
+          return;
+        }
         var curMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
         var ratio = curDist / gestureStartDist;
         var newScale = Math.max(0.005, Math.min(30, gestureStartScale * ratio));
+        if (!isFinite(newScale)) { resetGestureAnchor(); return; }
 
         var r = document.getElementById('overlayCanvas').getBoundingClientRect();
         var mx0 = gestureStartMid.x - r.left - r.width / 2;
@@ -350,21 +478,25 @@
         var my1 = -(curMid.y - r.top - r.height / 2);
         var worldAtMidX = mx0 / gestureStartScale - gestureStartView.ox;
         var worldAtMidY = my0 / gestureStartScale - gestureStartView.oy;
-
-        QCAD.state.view.scale = newScale;
-        QCAD.state.view.ox = mx1 / newScale - worldAtMidX;
-        QCAD.state.view.oy = my1 / newScale - worldAtMidY;
-        QCAD.renderBase(); QCAD.renderOverlay();
+        var nOx = mx1 / newScale - worldAtMidX;
+        var nOy = my1 / newScale - worldAtMidY;
+        if (isFinite(nOx) && isFinite(nOy)) {
+          QCAD.state.view.scale = newScale;
+          QCAD.state.view.ox = nOx;
+          QCAD.state.view.oy = nOy;
+          QCAD.renderBase(); QCAD.renderOverlay();
+        }
       }
       return;
     }
 
     var sPos = getCanvasPos(e);
     var rawW = QCAD.s2w(sPos.x, sPos.y);
+    if (!isFinite(rawW.x) || !isFinite(rawW.y)) return;
     var tool = QCAD.state.tool;
     var refPt = stepPts.length ? stepPts[stepPts.length - 1] : null;
+    var stCoords = document.getElementById('statusCoords');
 
-    // Grip dragging
     if (draggingGrip) {
       var gp = resolvePoint(rawW, draggingGrip.grip);
       moveEntityGrip(draggingGrip.ent, draggingGrip.grip, gp);
@@ -372,7 +504,6 @@
       return;
     }
 
-    // Marquee dragging
     if (marqueeStart && tool === 'select') {
       if (G.dist(marqueeStart, rawW) > worldTol() * 0.3) {
         QCAD.overlayState.marquee = { a: marqueeStart, b: rawW };
@@ -381,7 +512,6 @@
       return;
     }
 
-    // Live Trim drag preview
     if (tool === 'trim' && pointers.size === 1) {
       var hitT = G.hitTest(rawW, worldTol());
       liveTrimPreview = hitT ? G.computeTrim(hitT, rawW, QCAD.state.entities) : null;
@@ -390,7 +520,6 @@
       return;
     }
 
-    // Live Offset drag preview
     if (tool === 'offset' && liveOffsetEnt && pointers.size === 1) {
       if (G.entityDist(liveOffsetEnt, rawW) > worldTol() * 0.4) {
         liveOffsetDragged = true;
@@ -403,27 +532,28 @@
       return;
     }
 
-    // Aiming mode (holding stylus/touch before releasing to place point)
     if (aimingPoint) {
       aimingRawW = { x: rawW.x, y: rawW.y };
-      var ptAim = resolvePoint(rawW, refPt);
+      var ptAim = resolveAimPoint(rawW, refPt);
       QCAD.overlayState.cursorW = ptAim;
-      document.getElementById('statusCoords').textContent =
-        'X: ' + ptAim.x.toFixed(1) + '  Y: ' + ptAim.y.toFixed(1) +
-        '  (@' + (ptAim.x - QCAD.state.rz.x).toFixed(1) + ',' + (ptAim.y - QCAD.state.rz.y).toFixed(1) + ')';
+      if (stCoords) {
+        stCoords.textContent =
+          'X: ' + ptAim.x.toFixed(1) + '  Y: ' + ptAim.y.toFixed(1) +
+          '  (@' + (ptAim.x - QCAD.state.rz.x).toFixed(1) + ',' + (ptAim.y - QCAD.state.rz.y).toFixed(1) + ')';
+      }
       updateDraftPreview(ptAim);
       QCAD.renderOverlay();
       return;
     }
 
-    // Hover & drafting preview
     var pt = resolvePoint(rawW, refPt);
     QCAD.overlayState.cursorW = pt;
-    document.getElementById('statusCoords').textContent =
-      'X: ' + pt.x.toFixed(1) + '  Y: ' + pt.y.toFixed(1) +
-      '  (@' + (pt.x - QCAD.state.rz.x).toFixed(1) + ',' + (pt.y - QCAD.state.rz.y).toFixed(1) + ')';
+    if (stCoords) {
+      stCoords.textContent =
+        'X: ' + pt.x.toFixed(1) + '  Y: ' + pt.y.toFixed(1) +
+        '  (@' + (pt.x - QCAD.state.rz.x).toFixed(1) + ',' + (pt.y - QCAD.state.rz.y).toFixed(1) + ')';
+    }
 
-    // Hover highlight for pick-based tools
     if (['select', 'trim', 'trimBoth', 'offset', 'extend', 'fillet', 'divide', 'del'].indexOf(tool) !== -1) {
       var hv = G.hitTest(rawW, worldTol());
       QCAD.overlayState.hoverId = hv ? hv.id : null;
@@ -438,9 +568,15 @@
   function onPointerUp(e) {
     pointers.delete(e.pointerId);
 
+    // On pointercancel (OS gesture / rotation), abort cleanly without placing stray points
+    if (e.type === 'pointercancel') {
+      if (pointers.size === 0) forceResetPointers();
+      else if (gestureActive) resetGestureAnchor();
+      return;
+    }
+
     if (gestureActive) {
       if (pointers.size > 0) {
-        // Re-anchor remaining finger(s) so view never jumps on partial release
         resetGestureAnchor();
       } else {
         var dt = Date.now() - tapStartTime;
@@ -449,6 +585,7 @@
           else if (tapFingerCount === 3) QCAD.redo();
         }
         gestureActive = false;
+        gestureStartDist = 0;
         tapFingerCount = 0;
         tapStartTime = 0;
       }
@@ -456,11 +593,14 @@
     }
 
     if (aimingPoint) {
+      var finalPt = aimingLastPt ? { x: aimingLastPt.x, y: aimingLastPt.y } : null;
       var commitRaw = aimingRawW || QCAD.s2w(getCanvasPos(e).x, getCanvasPos(e).y);
       aimingPoint = false;
       aimingRawW = null;
+      aimingLastPt = null;
+      aimingLastSnap = null;
       QCAD.overlayState.aiming = false;
-      handleToolClick(commitRaw);
+      handleToolClick(commitRaw, finalPt);
       return;
     }
 
@@ -661,10 +801,11 @@
     }
   }
 
-  function handleToolClick(rawW) {
+  function handleToolClick(rawW, preResolvedPt) {
     var tool = QCAD.state.tool;
     var refPt = stepPts.length ? stepPts[stepPts.length - 1] : null;
-    var pt = resolvePoint(rawW, refPt);
+    var pt = preResolvedPt ? { x: preResolvedPt.x, y: preResolvedPt.y } : resolvePoint(rawW, refPt);
+    if (!isFinite(pt.x) || !isFinite(pt.y)) return;
     var layer = QCAD.state.activeLayer;
 
     if (tool === 'line') {
@@ -919,15 +1060,81 @@
   }
 
   // --- UI RENDERING ---
+  function ensureFlyoutEl() {
+    var fl = document.getElementById('toolFlyout');
+    if (!fl) {
+      fl = document.createElement('div');
+      fl.id = 'toolFlyout';
+      fl.className = 'tool-flyout hidden';
+      var vp = document.getElementById('viewport');
+      if (vp) vp.appendChild(fl);
+    }
+    return fl;
+  }
+
+  function renderFlyout(group, anchorBtn) {
+    var fl = ensureFlyoutEl();
+    var lang = QCAD.state.lang === 'ru' ? 'ru' : 'en';
+    fl.innerHTML = '<div class="tf-head">' + group[lang] + '</div><div class="tf-grid"></div>';
+    var grid = fl.querySelector('.tf-grid');
+    group.tools.forEach(function (tid) {
+      var pair = QCAD.t('tools.' + tid);
+      var b = document.createElement('button');
+      b.className = 'tf-btn' + (QCAD.state.tool === tid ? ' active' : '');
+      b.innerHTML = '<span class="t-code">' + pair[0] + '</span><span class="t-sub">' + pair[1] + '</span>';
+      b.onclick = function (ev) {
+        ev.stopPropagation();
+        setTool(tid);
+      };
+      grid.appendChild(b);
+    });
+    var vp = document.getElementById('viewport');
+    var vpRect = vp ? vp.getBoundingClientRect() : { top: 0, height: 600 };
+    var bRect = anchorBtn ? anchorBtn.getBoundingClientRect() : { top: vpRect.top + 8 };
+    var topPos = Math.max(8, bRect.top - vpRect.top - 4);
+    fl.style.top = Math.min(topPos, Math.max(8, vpRect.height - 230)) + 'px';
+    fl.classList.remove('hidden');
+  }
+
   function renderToolGrid() {
     var grid = document.getElementById('toolGrid');
     grid.innerHTML = '';
-    TOOL_ORDER.forEach(function (id) {
-      var pair = QCAD.t('tools.' + id);
+    grid.className = 'tool-rail';
+    var lang = QCAD.state.lang === 'ru' ? 'ru' : 'en';
+    var activeTool = QCAD.state.tool;
+    var activeGrp = findGroupForTool(activeTool);
+
+    TOOL_GROUPS.forEach(function (g) {
       var btn = document.createElement('button');
-      btn.className = 'tool-btn' + (QCAD.state.tool === id ? ' active' : '');
-      btn.innerHTML = '<span class="t-code">' + pair[0] + '</span><span class="t-sub">' + pair[1] + '</span>';
-      btn.onclick = function () { setTool(id); };
+      if (g.type === 'single') {
+        var pair = QCAD.t('tools.' + g.tool);
+        btn.className = 'tool-btn rail-btn' + (activeTool === g.tool ? ' active' : '');
+        btn.innerHTML = '<span class="t-code">' + pair[0] + '</span><span class="t-sub">' + pair[1] + '</span>';
+        btn.onclick = function (ev) {
+          ev.stopPropagation();
+          setTool(g.tool);
+        };
+      } else {
+        var showToolId = (activeGrp === g.id) ? activeTool : (lastToolInGroup[g.id] || g.tools[0]);
+        var tPair = QCAD.t('tools.' + showToolId);
+        var isActive = (activeGrp === g.id);
+        var isOpen = (openFolderId === g.id);
+        btn.className = 'tool-btn rail-btn folder-btn' + (isActive ? ' active' : '') + (isOpen ? ' open' : '');
+        btn.innerHTML =
+          '<span class="t-code">' + tPair[0] + '</span>' +
+          '<span class="t-sub">' + g[lang] + '</span>' +
+          '<span class="f-arrow">▸</span>';
+        btn.onclick = function (ev) {
+          ev.stopPropagation();
+          if (openFolderId === g.id) {
+            closeToolFlyout();
+          } else {
+            openFolderId = g.id;
+            renderToolGrid();
+            renderFlyout(g, btn);
+          }
+        };
+      }
       grid.appendChild(btn);
     });
   }
@@ -1191,6 +1398,11 @@
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
+    oc.addEventListener('lostpointercapture', forceResetPointers);
+    window.addEventListener('blur', forceResetPointers);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) forceResetPointers();
+    });
     oc.addEventListener('wheel', onWheel, { passive: false });
     oc.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 

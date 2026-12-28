@@ -37,28 +37,85 @@
     };
   };
 
+  var resizeTimers = [];
+  var lastResizeW = 0, lastResizeH = 0;
+
+  QCAD.sanitizeView = function () {
+    var v = QCAD.state.view;
+    if (!v || typeof v !== 'object') {
+      QCAD.state.view = { ox: 0, oy: 0, scale: 0.25 };
+      return;
+    }
+    if (!isFinite(v.scale) || v.scale < 0.005 || v.scale > 30) {
+      v.scale = isFinite(v.scale) ? Math.max(0.005, Math.min(30, v.scale)) : 0.25;
+    }
+    if (!isFinite(v.ox) || Math.abs(v.ox) > 1e8) v.ox = 0;
+    if (!isFinite(v.oy) || Math.abs(v.oy) > 1e8) v.oy = 0;
+  };
+
+  function scheduleResizeSync() {
+    resizeTimers.forEach(function (id) { clearTimeout(id); });
+    resizeTimers = [];
+    QCAD.resizeCanvases();
+    // Re-sync after iPadOS finishes animated rotation & 100dvh reflow
+    resizeTimers.push(setTimeout(function () { QCAD.resizeCanvases(); }, 120));
+    resizeTimers.push(setTimeout(function () { QCAD.resizeCanvases(); }, 350));
+    resizeTimers.push(setTimeout(function () { QCAD.resizeCanvases(); }, 650));
+  }
+
   QCAD.initRenderer = function () {
     baseCanvas = document.getElementById('baseCanvas');
     overlayCanvas = document.getElementById('overlayCanvas');
     bCtx = baseCanvas.getContext('2d');
     oCtx = overlayCanvas.getContext('2d');
+    QCAD.sanitizeView();
     QCAD.resizeCanvases();
-    window.addEventListener('resize', QCAD.resizeCanvases);
+    window.addEventListener('resize', scheduleResizeSync);
+    window.addEventListener('orientationchange', function () {
+      if (QCAD.resetInputState) QCAD.resetInputState();
+      scheduleResizeSync();
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleResizeSync);
+    }
+    if (window.ResizeObserver) {
+      var vpEl = document.getElementById('viewport');
+      if (vpEl) {
+        var ro = new ResizeObserver(function () { QCAD.resizeCanvases(); });
+        ro.observe(vpEl);
+      }
+    }
   };
 
   QCAD.resizeCanvases = function () {
     var vp = document.getElementById('viewport');
-    if (!vp) return;
+    if (!vp || !baseCanvas || !overlayCanvas) return;
+    QCAD.sanitizeView();
     var r = vp.getBoundingClientRect();
-    vpW = Math.max(1, r.width);
-    vpH = Math.max(1, r.height);
-    dpr = window.devicePixelRatio || 1;
+    // Ignore transient collapsed layout mid-animation
+    if (r.width < 20 || r.height < 20) return;
+    var nextW = Math.round(r.width);
+    var nextH = Math.round(r.height);
+    var nextDpr = Math.min(3, window.devicePixelRatio || 1);
+    var changed = (nextW !== lastResizeW || nextH !== lastResizeH || nextDpr !== dpr);
+    if (!changed) return;
+
+    var sizeChanged = (lastResizeW > 0 && (Math.abs(nextW - lastResizeW) > 10 || Math.abs(nextH - lastResizeH) > 10));
+    lastResizeW = nextW;
+    lastResizeH = nextH;
+    vpW = nextW;
+    vpH = nextH;
+    dpr = nextDpr;
     [baseCanvas, overlayCanvas].forEach(function (c) {
       c.width = Math.round(vpW * dpr);
       c.height = Math.round(vpH * dpr);
     });
-    QCAD.renderBase();
-    QCAD.renderOverlay();
+    if (sizeChanged && QCAD.resetInputState) {
+      QCAD.resetInputState();
+    }
+    // Draw synchronously on resize to prevent blank flashes or jerks during rotation
+    drawBaseNow();
+    drawOverlayNow();
   };
 
   function drawEntity(ctx, ent, colorOverride, width, dashed) {
@@ -346,15 +403,16 @@
       var sc = colors[ov.snap.type] || '#22c55e';
       oCtx.strokeStyle = sc;
       oCtx.lineWidth = 2;
+      var sz = ov.aiming ? 7 : 5;
       if (ov.snap.type === 'center' || ov.snap.type === 'quad') {
-        oCtx.beginPath(); oCtx.arc(sp.x, sp.y, 6, 0, Math.PI * 2); oCtx.stroke();
+        oCtx.beginPath(); oCtx.arc(sp.x, sp.y, sz + 1, 0, Math.PI * 2); oCtx.stroke();
       } else if (ov.snap.type === 'inter') {
         oCtx.beginPath();
-        oCtx.moveTo(sp.x - 6, sp.y - 6); oCtx.lineTo(sp.x + 6, sp.y + 6);
-        oCtx.moveTo(sp.x + 6, sp.y - 6); oCtx.lineTo(sp.x - 6, sp.y + 6);
+        oCtx.moveTo(sp.x - sz, sp.y - sz); oCtx.lineTo(sp.x + sz, sp.y + sz);
+        oCtx.moveTo(sp.x + sz, sp.y - sz); oCtx.lineTo(sp.x - sz, sp.y + sz);
         oCtx.stroke();
       } else {
-        oCtx.strokeRect(sp.x - 5, sp.y - 5, 10, 10);
+        oCtx.strokeRect(sp.x - sz, sp.y - sz, sz * 2, sz * 2);
       }
 
       // Label offset up-right so Apple Pencil tip doesn't cover it
