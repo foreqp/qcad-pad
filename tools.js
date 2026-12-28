@@ -31,6 +31,9 @@
   var tapStartTime = 0;
   var tapMoved = false;
   var pendingTouchClick = null;
+  var aimingPoint = false;
+  var aimingRawW = null;
+  var AIM_TOOLS = { line: 1, polyline: 1, rect: 1, circle: 1, arc: 1, dim: 1, measure: 1, move: 1, rotate: 1, mirror: 1 };
 
   function resetGestureAnchor() {
     var pts = Array.from(pointers.values());
@@ -95,6 +98,7 @@
     ov.polarLine = null;
     ov.badge = null;
     ov.marquee = null;
+    ov.aiming = false;
   }
 
   function resetToolState() {
@@ -105,6 +109,8 @@
     liveOffsetEnt = null;
     liveOffsetDragged = false;
     liveTrimPreview = null;
+    aimingPoint = false;
+    aimingRawW = null;
     clearOverlayDraft();
     updatePrompt();
     QCAD.renderOverlay();
@@ -220,6 +226,9 @@
       // Enter pinch-zoom/pan immediately and cancel any half-started drag/tap
       gestureActive = true;
       pendingTouchClick = null;
+      aimingPoint = false;
+      aimingRawW = null;
+      QCAD.overlayState.aiming = false;
       draggingGrip = null;
       marqueeStart = null;
       liveOffsetDragged = false;
@@ -292,7 +301,20 @@
       return;
     }
 
-    // Standard point-click tools: defer finger touch to pointerup so 2-finger zoom never drops stray points
+    // Point-placement tools on Apple Pencil / touch: aim while holding, commit point on release
+    if ((e.pointerType === 'pen' || e.pointerType === 'touch') && AIM_TOOLS[tool]) {
+      aimingPoint = true;
+      aimingRawW = { x: rawW.x, y: rawW.y };
+      QCAD.overlayState.aiming = true;
+      var refA = stepPts.length ? stepPts[stepPts.length - 1] : null;
+      var ptA = resolvePoint(rawW, refA);
+      QCAD.overlayState.cursorW = ptA;
+      updateDraftPreview(ptA);
+      QCAD.renderOverlay();
+      return;
+    }
+
+    // Other click tools (trimBoth, extend, fillet, divide, join, del): defer finger touch so 2-finger zoom never drops stray taps
     if (e.pointerType === 'touch') {
       pendingTouchClick = { x: rawW.x, y: rawW.y };
     } else {
@@ -381,6 +403,19 @@
       return;
     }
 
+    // Aiming mode (holding stylus/touch before releasing to place point)
+    if (aimingPoint) {
+      aimingRawW = { x: rawW.x, y: rawW.y };
+      var ptAim = resolvePoint(rawW, refPt);
+      QCAD.overlayState.cursorW = ptAim;
+      document.getElementById('statusCoords').textContent =
+        'X: ' + ptAim.x.toFixed(1) + '  Y: ' + ptAim.y.toFixed(1) +
+        '  (@' + (ptAim.x - QCAD.state.rz.x).toFixed(1) + ',' + (ptAim.y - QCAD.state.rz.y).toFixed(1) + ')';
+      updateDraftPreview(ptAim);
+      QCAD.renderOverlay();
+      return;
+    }
+
     // Hover & drafting preview
     var pt = resolvePoint(rawW, refPt);
     QCAD.overlayState.cursorW = pt;
@@ -417,6 +452,15 @@
         tapFingerCount = 0;
         tapStartTime = 0;
       }
+      return;
+    }
+
+    if (aimingPoint) {
+      var commitRaw = aimingRawW || QCAD.s2w(getCanvasPos(e).x, getCanvasPos(e).y);
+      aimingPoint = false;
+      aimingRawW = null;
+      QCAD.overlayState.aiming = false;
+      handleToolClick(commitRaw);
       return;
     }
 
@@ -540,6 +584,14 @@
       if (grip.key === 'c') { ent.cx = pt.x; ent.cy = pt.y; }
       else if (grip.key === 'a1') ent.start = G.normAng(Math.atan2(pt.y - ent.cy, pt.x - ent.cx));
       else if (grip.key === 'a2') ent.end = G.normAng(Math.atan2(pt.y - ent.cy, pt.x - ent.cx));
+    } else if (ent.type === 'dim') {
+      if (grip.key === 'p1') { ent.x1 = pt.x; ent.y1 = pt.y; }
+      else if (grip.key === 'p2') { ent.x2 = pt.x; ent.y2 = pt.y; }
+      else if (grip.key === 'mid') {
+        ent.pos = { x: pt.x, y: pt.y };
+        var ddx = ent.x2 - ent.x1, ddy = ent.y2 - ent.y1, dl = Math.hypot(ddx, ddy) || 1;
+        ent.offset = ((pt.x - ent.x1) * (-ddy / dl) + (pt.y - ent.y1) * (ddx / dl));
+      }
     }
     grip.x = pt.x; grip.y = pt.y;
   }
@@ -592,14 +644,16 @@
       var mEnts = QCAD.state.entities.filter(function (e) { return QCAD.state.selected.indexOf(e.id) !== -1; });
       ov.ghosts = mEnts.map(function (e) { return G.mirrorEntity(e, p0, pt); });
     } else if (tool === 'dim') {
+      var dMode = QCAD.state.opts.dimMode || 'aligned';
       if (stepPts.length === 1) {
         ov.draft.push({ type: 'line', x1: p0.x, y1: p0.y, x2: pt.x, y2: pt.y });
-        ov.badge = G.dist(p0, pt).toFixed(1) + ' mm';
+        var dVal = dMode === 'horiz' ? Math.abs(pt.x - p0.x) : (dMode === 'vert' ? Math.abs(pt.y - p0.y) : G.dist(p0, pt));
+        ov.badge = dVal.toFixed(1) + ' mm';
       } else {
         var p1 = stepPts[1];
         var ddx = p1.x - p0.x, ddy = p1.y - p0.y, dl = Math.hypot(ddx, ddy) || 1;
         var off = ((pt.x - p0.x) * (-ddy / dl) + (pt.y - p0.y) * (ddx / dl));
-        ov.draft.push({ type: 'dim', x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y, offset: off });
+        ov.draft.push({ type: 'dim', mode: dMode, x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y, pos: { x: pt.x, y: pt.y }, offset: off });
       }
     } else if (tool === 'measure') {
       ov.draft.push({ type: 'line', x1: p0.x, y1: p0.y, x2: pt.x, y2: pt.y });
@@ -758,9 +812,10 @@
       stepPts.push(pt);
       if (stepPts.length === 3) {
         var d0 = stepPts[0], d1 = stepPts[1];
+        var dMode = QCAD.state.opts.dimMode || 'aligned';
         var ddx = d1.x - d0.x, ddy = d1.y - d0.y, dl = Math.hypot(ddx, ddy) || 1;
         var off = ((pt.x - d0.x) * (-ddy / dl) + (pt.y - d0.y) * (ddx / dl));
-        QCAD.state.entities.push({ id: QCAD.uid(), type: 'dim', layer: 'dims', x1: d0.x, y1: d0.y, x2: d1.x, y2: d1.y, offset: off });
+        QCAD.state.entities.push({ id: QCAD.uid(), type: 'dim', layer: 'dims', mode: dMode, x1: d0.x, y1: d0.y, x2: d1.x, y2: d1.y, pos: { x: pt.x, y: pt.y }, offset: off });
         QCAD.pushUndo();
         stepPts = []; clearOverlayDraft(); QCAD.renderBase();
       }
@@ -914,6 +969,17 @@
           var n = parseFloat(v); if (n >= 0) { o.filletRadius = n; QCAD.refreshUI(); }
         });
       });
+    } else if (tool === 'dim') {
+      var isRu = QCAD.state.lang === 'ru';
+      var curMode = o.dimMode || 'aligned';
+      var modes = [
+        ['aligned', isRu ? 'Выровн. (DA)' : 'Aligned (DA)'],
+        ['horiz', isRu ? 'Гориз. (DH)' : 'Horiz (DH)'],
+        ['vert', isRu ? 'Верт. (DV)' : 'Vert (DV)']
+      ];
+      modes.forEach(function (m) {
+        addChip(m[1], curMode === m[0], function () { o.dimMode = m[0]; QCAD.refreshUI(); });
+      });
     } else if (tool === 'polyline' && stepPts.length >= 2) {
       addChip(QCAD.t('opts.close'), false, function () { finishPolyline(true); });
       addChip('OK', false, function () { finishPolyline(false); });
@@ -1003,7 +1069,22 @@
           QCAD.state.entities = QCAD.state.entities.filter(function (x) { return x.id !== ent.id; }).concat(lines);
           QCAD.state.selected = []; QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI();
         });
+      } else if (ent && ent.type === 'dim') {
+        var dgSel = G.dimGeometry(ent);
+        var isRuD = QCAD.state.lang === 'ru';
+        addLbl((isRuD ? 'Размер: ' : 'Dim: ') + dgSel.len.toFixed(1) + ' mm');
+        [['aligned', 'DA'], ['horiz', 'DH'], ['vert', 'DV']].forEach(function (dm) {
+          addChip(dm[1], (ent.mode || 'aligned') === dm[0], function () {
+            ent.mode = dm[0];
+            QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI();
+          });
+        });
       }
+      addChip(QCAD.state.lang === 'ru' ? 'Удалить' : 'Delete', false, function () { deleteSelected(); });
+      addChip(QCAD.t('opts.clearSel'), false, function () { QCAD.state.selected = []; QCAD.renderBase(); QCAD.refreshUI(); });
+    } else if (tool === 'select' && QCAD.state.selected.length > 1) {
+      addLbl((QCAD.state.lang === 'ru' ? 'Выбрано: ' : 'Selected: ') + QCAD.state.selected.length);
+      addChip(QCAD.state.lang === 'ru' ? 'Удалить' : 'Delete', false, function () { deleteSelected(); });
       addChip(QCAD.t('opts.clearSel'), false, function () { QCAD.state.selected = []; QCAD.renderBase(); QCAD.refreshUI(); });
     } else {
       addLbl(QCAD.t('tools.' + tool)[1] + ' | ' + QCAD.t('layers') + ': ' + QCAD.getLayer(QCAD.state.activeLayer).name);

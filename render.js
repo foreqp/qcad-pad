@@ -17,7 +17,8 @@
     trimCut: null,
     hoverId: null,
     marquee: null,
-    badge: null
+    badge: null,
+    aiming: false
   };
 
   QCAD.w2s = function (wx, wy) {
@@ -104,26 +105,59 @@
       var p1 = QCAD.w2s(ent.x1, ent.y1), p2 = QCAD.w2s(ent.x2, ent.y2);
       var d1 = QCAD.w2s(dg.d1.x, dg.d1.y), d2 = QCAD.w2s(dg.d2.x, dg.d2.y);
       ctx.save();
-      ctx.lineWidth = 1;
+      // Extension lines with 3px gap from object and 6px overshoot past dim line
+      function drawExt(ps, ds) {
+        var ex = ds.x - ps.x, ey = ds.y - ps.y, el = Math.hypot(ex, ey);
+        if (el < 2) return;
+        var ux = ex / el, uy = ey / el;
+        var gap = Math.min(4, el * 0.25);
+        ctx.beginPath();
+        ctx.moveTo(ps.x + ux * gap, ps.y + uy * gap);
+        ctx.lineTo(ds.x + ux * 6, ds.y + uy * 6);
+        ctx.stroke();
+      }
+      ctx.lineWidth = Math.max(1, (width || 1.25) * 0.85);
       ctx.globalAlpha = 0.65;
-      ctx.beginPath();
-      ctx.moveTo(p1.x, p1.y); ctx.lineTo(d1.x, d1.y);
-      ctx.moveTo(p2.x, p2.y); ctx.lineTo(d2.x, d2.y);
-      ctx.stroke();
+      drawExt(p1, d1);
+      drawExt(p2, d2);
+
+      // Main dimension line
       ctx.globalAlpha = 1;
+      ctx.lineWidth = width || 1.25;
       ctx.beginPath();
       ctx.moveTo(d1.x, d1.y); ctx.lineTo(d2.x, d2.y);
       ctx.stroke();
-      // Ticks
-      ctx.beginPath(); ctx.arc(d1.x, d1.y, 2.5, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(d2.x, d2.y, 2.5, 0, Math.PI * 2); ctx.fill();
-      // Label
+
+      // QCAD architectural 45-deg ticks at d1 and d2
+      var ddx = d2.x - d1.x, ddy = d2.y - d1.y;
+      var sAng = Math.atan2(ddy, ddx);
+      var tAng = sAng - Math.PI / 4;
+      var tx = Math.cos(tAng) * 5, ty = Math.sin(tAng) * 5;
+      ctx.lineWidth = Math.max(1.6, (width || 1.25) * 1.2);
+      ctx.beginPath();
+      ctx.moveTo(d1.x - tx, d1.y - ty); ctx.lineTo(d1.x + tx, d1.y + ty);
+      ctx.moveTo(d2.x - tx, d2.y - ty); ctx.lineTo(d2.x + tx, d2.y + ty);
+      ctx.stroke();
+
+      // Readable rotated dimension label with pill background
       var mid = QCAD.w2s(dg.mid.x, dg.mid.y);
-      var txt = Math.round(dg.len * 10) / 10 + ' mm';
-      ctx.font = '600 11px ui-monospace, Menlo, monospace';
+      var txt = (Math.round(dg.len * 10) / 10).toString();
+      var lblAng = sAng;
+      if (lblAng > Math.PI / 2) lblAng -= Math.PI;
+      if (lblAng < -Math.PI / 2) lblAng += Math.PI;
+      ctx.translate(mid.x, mid.y);
+      ctx.rotate(lblAng);
+      ctx.font = '600 12px ui-monospace, Menlo, monospace';
+      var tw = ctx.measureText(txt).width + 10;
+      var isLight = QCAD.state.settings.theme === 'light';
+      ctx.fillStyle = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(15,23,42,0.88)';
+      ctx.beginPath();
+      ctx.roundRect(-tw / 2, -20, tw, 16, 4);
+      ctx.fill();
+      ctx.fillStyle = col;
       ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(txt, mid.x, mid.y - 4);
+      ctx.textBaseline = 'middle';
+      ctx.fillText(txt, 0, -12);
       ctx.restore();
     }
     ctx.setLineDash([]);
@@ -289,6 +323,20 @@
       oCtx.fillRect(rx, ry, rw, rh);
       oCtx.strokeRect(rx, ry, rw, rh);
       oCtx.setLineDash([]);
+    }
+
+    // Subtle aiming reticle while holding Apple Pencil / touch before release
+    if (ov.aiming && ov.cursorW) {
+      var ap = QCAD.w2s(ov.cursorW.x, ov.cursorW.y);
+      oCtx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+      oCtx.lineWidth = 1;
+      oCtx.beginPath();
+      oCtx.moveTo(ap.x - 16, ap.y); oCtx.lineTo(ap.x + 16, ap.y);
+      oCtx.moveTo(ap.x, ap.y - 16); oCtx.lineTo(ap.x, ap.y + 16);
+      oCtx.stroke();
+      oCtx.beginPath();
+      oCtx.arc(ap.x, ap.y, 8, 0, Math.PI * 2);
+      oCtx.stroke();
     }
 
     // Snap marker + offset floating label

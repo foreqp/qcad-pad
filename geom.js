@@ -176,23 +176,49 @@
       return Math.min(G.dist(p, p1), G.dist(p, p2));
     }
     if (ent.type === 'dim') {
-      var d1 = G.projectPtToSeg(p, { x: ent.x1, y: ent.y1 }, { x: ent.x2, y: ent.y2 }).dist;
-      var dimPts = G.dimGeometry(ent);
-      var d2 = G.projectPtToSeg(p, dimPts.d1, dimPts.d2).dist;
-      return Math.min(d1, d2);
+      var dg = G.dimGeometry(ent);
+      var p1 = { x: ent.x1, y: ent.y1 }, p2 = { x: ent.x2, y: ent.y2 };
+      var dLine = G.projectPtToSeg(p, dg.d1, dg.d2).dist;
+      var dExt1 = G.projectPtToSeg(p, p1, dg.d1).dist;
+      var dExt2 = G.projectPtToSeg(p, p2, dg.d2).dist;
+      var dLbl = G.dist(p, dg.mid);
+      return Math.min(dLine, dExt1, dExt2, dLbl);
     }
     return Infinity;
   };
 
   G.dimGeometry = function (ent) {
+    var mode = ent.mode || 'aligned';
+    var pos = ent.pos || null;
+    if (mode === 'horiz') {
+      var dimY = pos ? pos.y : (Math.max(ent.y1, ent.y2) + (ent.offset || 0));
+      var hd1 = { x: ent.x1, y: dimY }, hd2 = { x: ent.x2, y: dimY };
+      return {
+        d1: hd1, d2: hd2,
+        mid: { x: (hd1.x + hd2.x) / 2, y: dimY },
+        len: Math.abs(ent.x2 - ent.x1),
+        ang: 0, nx: 0, ny: 1, mode: 'horiz'
+      };
+    }
+    if (mode === 'vert') {
+      var dimX = pos ? pos.x : (Math.max(ent.x1, ent.x2) + (ent.offset || 0));
+      var vd1 = { x: dimX, y: ent.y1 }, vd2 = { x: dimX, y: ent.y2 };
+      return {
+        d1: vd1, d2: vd2,
+        mid: { x: dimX, y: (vd1.y + vd2.y) / 2 },
+        len: Math.abs(ent.y2 - ent.y1),
+        ang: Math.PI / 2, nx: 1, ny: 0, mode: 'vert'
+      };
+    }
     var dx = ent.x2 - ent.x1, dy = ent.y2 - ent.y1;
-    var len = Math.hypot(dx, dy) || 1;
-    var nx = -dy / len, ny = dx / len;
-    var off = ent.offset || 0;
+    var len = Math.hypot(dx, dy);
+    var safeLen = len || 1;
+    var nx = -dy / safeLen, ny = dx / safeLen;
+    var off = pos ? ((pos.x - ent.x1) * nx + (pos.y - ent.y1) * ny) : (ent.offset || 0);
     var d1 = { x: ent.x1 + nx * off, y: ent.y1 + ny * off };
     var d2 = { x: ent.x2 + nx * off, y: ent.y2 + ny * off };
     var mid = { x: (d1.x + d2.x) / 2, y: (d1.y + d2.y) / 2 };
-    return { d1: d1, d2: d2, mid: mid, len: len, ang: Math.atan2(dy, dx), nx: nx, ny: ny };
+    return { d1: d1, d2: d2, mid: mid, len: len, ang: Math.atan2(dy, dx), nx: nx, ny: ny, mode: 'aligned' };
   };
 
   G.entityBBox = function (ent) {
@@ -259,6 +285,14 @@
         { key: 'c', x: ent.cx, y: ent.cy },
         { key: 'a1', x: p1.x, y: p1.y },
         { key: 'a2', x: p2.x, y: p2.y }
+      ];
+    }
+    if (ent.type === 'dim') {
+      var dg = G.dimGeometry(ent);
+      return [
+        { key: 'p1', x: ent.x1, y: ent.y1 },
+        { key: 'p2', x: ent.x2, y: ent.y2 },
+        { key: 'mid', x: dg.mid.x, y: dg.mid.y }
       ];
     }
     return [];
@@ -657,7 +691,10 @@
   // --- TRANSFORMATIONS ---
   G.translateEntity = function (ent, dx, dy) {
     var e = QCAD.clone(ent);
-    if (e.type === 'line' || e.type === 'dim') { e.x1 += dx; e.y1 += dy; e.x2 += dx; e.y2 += dy; }
+    if (e.type === 'line' || e.type === 'dim') {
+      e.x1 += dx; e.y1 += dy; e.x2 += dx; e.y2 += dy;
+      if (e.pos) { e.pos.x += dx; e.pos.y += dy; }
+    }
     else if (e.type === 'circle' || e.type === 'arc') { e.cx += dx; e.cy += dy; }
     else if (e.type === 'poly') { e.pts.forEach(function (p) { p.x += dx; p.y += dy; }); }
     return e;
@@ -675,6 +712,7 @@
       var p1 = G.rotatePt({ x: e.x1, y: e.y1 }, c, rad);
       var p2 = G.rotatePt({ x: e.x2, y: e.y2 }, c, rad);
       e.x1 = p1.x; e.y1 = p1.y; e.x2 = p2.x; e.y2 = p2.y;
+      if (e.pos) e.pos = G.rotatePt(e.pos, c, rad);
     } else if (e.type === 'circle') {
       var pc = G.rotatePt({ x: e.cx, y: e.cy }, c, rad);
       e.cx = pc.x; e.cy = pc.y;
@@ -704,6 +742,7 @@
       var p1 = G.mirrorPt({ x: e.x1, y: e.y1 }, a, b);
       var p2 = G.mirrorPt({ x: e.x2, y: e.y2 }, a, b);
       e.x1 = p1.x; e.y1 = p1.y; e.x2 = p2.x; e.y2 = p2.y;
+      if (e.pos) e.pos = G.mirrorPt(e.pos, a, b);
     } else if (e.type === 'circle') {
       var pc = G.mirrorPt({ x: e.cx, y: e.cy }, a, b);
       e.cx = pc.x; e.cy = pc.y;
