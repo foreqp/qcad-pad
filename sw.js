@@ -1,4 +1,4 @@
-const CACHE_NAME = 'qcad-pad-v7.1.0';
+const CACHE_NAME = 'qcad-pad-v7.4.0';
 const ASSETS = [
   './',
   './index.html',

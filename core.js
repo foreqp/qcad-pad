@@ -220,6 +220,33 @@
     return l ? l.locked : false;
   };
 
+  function computeNextId(entities, currentNext) {
+    var maxId = (typeof currentNext === 'number' && isFinite(currentNext) && currentNext >= 1) ? Math.floor(currentNext) : 1;
+    if (Array.isArray(entities)) {
+      for (var i = 0; i < entities.length; i++) {
+        var n = parseInt(String((entities[i] && entities[i].id) || '').replace(/\D/g, ''), 10);
+        if (isFinite(n) && n >= maxId) maxId = n + 1;
+      }
+    }
+    return maxId;
+  }
+
+  function trimUndoStack() {
+    var st = QCAD.state.undoStack;
+    if (!st.length) return;
+    var latestLen = st[st.length - 1].length;
+    var maxSteps = latestLen > 250000 ? 12 : 40;
+    while (st.length > maxSteps) st.shift();
+    var total = 0;
+    for (var i = st.length - 1; i >= 0; i--) {
+      total += st[i].length;
+      if (total > 6000000 && i > 0) {
+        st.splice(0, i);
+        break;
+      }
+    }
+  }
+
   QCAD.pushUndo = function () {
     var snap = JSON.stringify({
       entities: QCAD.state.entities,
@@ -230,52 +257,55 @@
     var st = QCAD.state.undoStack;
     if (st.length && st[st.length - 1] === snap) return;
     st.push(snap);
-    if (st.length > 60) st.shift();
+    trimUndoStack();
     QCAD.state.redoStack = [];
     QCAD.scheduleSave();
   };
 
-  QCAD.undo = function () {
-    var st = QCAD.state.undoStack;
-    if (st.length <= 1) { QCAD.toast('Nothing to undo'); return; }
-    var cur = st.pop();
-    QCAD.state.redoStack.push(cur);
-    var prev = JSON.parse(st[st.length - 1]);
-    QCAD.state.entities = prev.entities;
-    QCAD.state.layers = prev.layers;
-    QCAD.state.activeLayer = prev.activeLayer;
-    QCAD.state.nextId = prev.nextId || QCAD.state.nextId;
+  function applySnapshot(snapData) {
+    QCAD.state.entities = Array.isArray(snapData.entities) ? snapData.entities : [];
+    QCAD.state.layers = (Array.isArray(snapData.layers) && snapData.layers.length) ? snapData.layers : QCAD.defaultLayers();
+    QCAD.state.activeLayer = snapData.activeLayer || QCAD.state.layers[0].id;
+    QCAD.state.nextId = computeNextId(QCAD.state.entities, snapData.nextId || QCAD.state.nextId);
     QCAD.state.selected = [];
-    QCAD.scheduleSave();
+    if (QCAD.onStateRestored) QCAD.onStateRestored();
+    QCAD.saveToStorage();
     if (QCAD.renderBase) QCAD.renderBase();
     if (QCAD.renderOverlay) QCAD.renderOverlay();
     if (QCAD.refreshUI) QCAD.refreshUI();
+  }
+
+  QCAD.undo = function () {
+    var st = QCAD.state.undoStack;
+    if (st.length <= 1) { QCAD.toast(QCAD.state.lang === 'ru' ? 'Нечего отменять' : 'Nothing to undo'); return; }
+    var cur = st.pop();
+    QCAD.state.redoStack.push(cur);
+    if (QCAD.state.redoStack.length > 20) QCAD.state.redoStack.shift();
+    applySnapshot(JSON.parse(st[st.length - 1]));
   };
 
   QCAD.redo = function () {
     var rs = QCAD.state.redoStack;
-    if (!rs.length) { QCAD.toast('Nothing to redo'); return; }
+    if (!rs.length) { QCAD.toast(QCAD.state.lang === 'ru' ? 'Нечего возвращать' : 'Nothing to redo'); return; }
     var next = rs.pop();
     QCAD.state.undoStack.push(next);
-    var data = JSON.parse(next);
-    QCAD.state.entities = data.entities;
-    QCAD.state.layers = data.layers;
-    QCAD.state.activeLayer = data.activeLayer;
-    QCAD.state.nextId = data.nextId || QCAD.state.nextId;
-    QCAD.state.selected = [];
-    QCAD.scheduleSave();
-    if (QCAD.renderBase) QCAD.renderBase();
-    if (QCAD.renderOverlay) QCAD.renderOverlay();
-    if (QCAD.refreshUI) QCAD.refreshUI();
+    trimUndoStack();
+    applySnapshot(JSON.parse(next));
   };
 
   var saveTimer = null;
+  var lastQuotaWarnTs = 0;
+
   QCAD.scheduleSave = function () {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(QCAD.saveToStorage, 800);
+    saveTimer = setTimeout(QCAD.saveToStorage, 600);
   };
 
   QCAD.saveToStorage = function () {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     try {
       var payload = {
         v: 7,
@@ -291,8 +321,23 @@
         nextId: QCAD.state.nextId
       };
       localStorage.setItem(QCAD.STORAGE_KEY, JSON.stringify(payload));
-    } catch (e) {}
+    } catch (e) {
+      var now = Date.now();
+      if (now - lastQuotaWarnTs > 30000) {
+        lastQuotaWarnTs = now;
+        QCAD.toast(QCAD.state.lang === 'ru'
+          ? 'Автосохранение не удалось (лимит памяти) — сохраните .qpad ↓'
+          : 'Autosave failed (storage full) — export .qpad ↓');
+      }
+    }
   };
+
+  // Flush unsaved edits immediately when hiding, rotating, or closing the PWA
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) QCAD.saveToStorage();
+  });
+  window.addEventListener('pagehide', function () { QCAD.saveToStorage(); });
+  window.addEventListener('beforeunload', function () { QCAD.saveToStorage(); });
 
   QCAD.loadFromStorage = function () {
     try {
@@ -304,16 +349,21 @@
       if (Array.isArray(d.entities)) QCAD.state.entities = d.entities;
       if (Array.isArray(d.layers) && d.layers.length) QCAD.state.layers = d.layers;
       if (d.activeLayer) QCAD.state.activeLayer = d.activeLayer;
-      if (d.rz) QCAD.state.rz = d.rz;
-      if (d.view && isFinite(d.view.scale)) QCAD.state.view = d.view;
+      if (d.rz && isFinite(d.rz.x) && isFinite(d.rz.y)) QCAD.state.rz = d.rz;
+      if (d.view && isFinite(d.view.scale) && isFinite(d.view.ox) && isFinite(d.view.oy)) {
+        QCAD.state.view = d.view;
+      }
       if (d.snaps) Object.assign(QCAD.state.snaps, d.snaps);
       if (d.settings) Object.assign(QCAD.state.settings, d.settings);
       if (d.opts) Object.assign(QCAD.state.opts, d.opts);
-      if (d.nextId) QCAD.state.nextId = d.nextId;
-    } catch (e) {}
+      QCAD.state.nextId = computeNextId(QCAD.state.entities, d.nextId);
+    } catch (e) {
+      QCAD.toast(QCAD.state.lang === 'ru' ? 'Ошибка чтения автосохранения' : 'Failed to load autosave');
+    }
   };
 
   QCAD.exportQpadFile = function () {
+    QCAD.saveToStorage();
     var payload = {
       format: 'QCAD_PAD_PROJECT',
       version: 7,
@@ -323,6 +373,8 @@
       activeLayer: QCAD.state.activeLayer,
       rz: QCAD.state.rz,
       view: QCAD.state.view,
+      snaps: QCAD.state.snaps,
+      opts: QCAD.state.opts,
       settings: QCAD.state.settings
     };
     var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -330,8 +382,12 @@
     var stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
     a.href = URL.createObjectURL(blob);
     a.download = 'drawing-' + stamp + '.qpad';
+    document.body.appendChild(a);
     a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+    setTimeout(function () {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      URL.revokeObjectURL(a.href);
+    }, 2000);
     QCAD.toast(QCAD.state.lang === 'ru' ? 'Проект .qpad сохранён' : 'Project .qpad saved');
   };
 
@@ -342,16 +398,18 @@
       QCAD.state.entities = d.entities;
       if (Array.isArray(d.layers) && d.layers.length) QCAD.state.layers = d.layers;
       if (d.activeLayer) QCAD.state.activeLayer = d.activeLayer;
-      if (d.rz) QCAD.state.rz = d.rz;
-      if (d.view && isFinite(d.view.scale)) QCAD.state.view = d.view;
-      var maxId = 1;
-      for (var i = 0; i < d.entities.length; i++) {
-        var n = parseInt(String(d.entities[i].id || '').replace(/\D/g, ''), 10);
-        if (n >= maxId) maxId = n + 1;
+      if (d.rz && isFinite(d.rz.x) && isFinite(d.rz.y)) QCAD.state.rz = d.rz;
+      if (d.view && isFinite(d.view.scale) && isFinite(d.view.ox) && isFinite(d.view.oy)) {
+        QCAD.state.view = d.view;
       }
-      QCAD.state.nextId = maxId;
+      if (d.snaps) Object.assign(QCAD.state.snaps, d.snaps);
+      if (d.opts) Object.assign(QCAD.state.opts, d.opts);
+      if (QCAD.sanitizeView) QCAD.sanitizeView();
+      QCAD.state.nextId = computeNextId(d.entities, 1);
       QCAD.state.selected = [];
+      if (QCAD.onStateRestored) QCAD.onStateRestored();
       QCAD.pushUndo();
+      QCAD.saveToStorage();
       if (QCAD.renderBase) QCAD.renderBase();
       if (QCAD.renderOverlay) QCAD.renderOverlay();
       if (QCAD.refreshUI) QCAD.refreshUI();

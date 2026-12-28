@@ -29,6 +29,15 @@
   var liveOffsetDragged = false;
   var liveTrimPreview = null;
   var numpadCallback = null;
+  var npReplaceOnFirstKey = false;
+  var lastDirAng = 0;
+
+  function closeNumpad() {
+    var np = document.getElementById('numpad');
+    if (np) np.classList.add('hidden');
+    numpadCallback = null;
+    npReplaceOnFirstKey = false;
+  }
 
   // Multi-touch state
   var pointers = new Map();
@@ -162,10 +171,12 @@
     aimingRawW = null;
     aimingLastPt = null;
     aimingLastSnap = null;
+    closeNumpad();
     clearOverlayDraft();
     updatePrompt();
     QCAD.renderOverlay();
   }
+  QCAD.onStateRestored = resetToolState;
 
   function findGroupForTool(id) {
     for (var i = 0; i < TOOL_GROUPS.length; i++) {
@@ -305,7 +316,10 @@
 
   function onPointerDown(e) {
     if (e.button === 2) { resetToolState(); return; }
-    closeToolFlyout();
+    if (openFolderId) {
+      closeToolFlyout();
+      return;
+    }
     pruneStalePointers();
 
     var now = Date.now();
@@ -746,12 +760,16 @@
 
     var p0 = stepPts[0];
     if (tool === 'line') {
+      var lDist = G.dist(p0, pt);
+      if (lDist > 1e-3) lastDirAng = Math.atan2(pt.y - p0.y, pt.x - p0.x);
       ov.draft.push({ type: 'line', x1: p0.x, y1: p0.y, x2: pt.x, y2: pt.y });
-      ov.badge = G.dist(p0, pt).toFixed(1) + ' mm  ' + (Math.atan2(pt.y - p0.y, pt.x - p0.x) * 180 / Math.PI).toFixed(1) + '°';
+      ov.badge = lDist.toFixed(1) + ' mm  ' + (Math.atan2(pt.y - p0.y, pt.x - p0.x) * 180 / Math.PI).toFixed(1) + '°';
     } else if (tool === 'polyline') {
       var last = stepPts[stepPts.length - 1];
+      var plDist = G.dist(last, pt);
+      if (plDist > 1e-3) lastDirAng = Math.atan2(pt.y - last.y, pt.x - last.x);
       ov.draft.push({ type: 'poly', pts: stepPts.concat([pt]), closed: false });
-      ov.badge = G.dist(last, pt).toFixed(1) + ' mm';
+      ov.badge = plDist.toFixed(1) + ' mm';
     } else if (tool === 'rect') {
       ov.draft.push({ type: 'poly', closed: true, pts: [p0, { x: pt.x, y: p0.y }, pt, { x: p0.x, y: pt.y }] });
       ov.badge = Math.abs(pt.x - p0.x).toFixed(1) + ' × ' + Math.abs(pt.y - p0.y).toFixed(1);
@@ -771,6 +789,7 @@
     } else if (tool === 'move') {
       var tPt = applyAxisLock(pt, p0);
       var dx = tPt.x - p0.x, dy = tPt.y - p0.y;
+      if (Math.hypot(dx, dy) > 1e-3) lastDirAng = Math.atan2(dy, dx);
       var selEnts = QCAD.state.entities.filter(function (e) { return QCAD.state.selected.indexOf(e.id) !== -1; });
       ov.ghosts = selEnts.map(function (e) { return G.translateEntity(e, dx, dy); });
       ov.badge = 'dX ' + dx.toFixed(1) + '  dY ' + dy.toFixed(1);
@@ -813,6 +832,7 @@
       else {
         var a = stepPts[0];
         if (G.dist(a, pt) > 1e-4) {
+          lastDirAng = Math.atan2(pt.y - a.y, pt.x - a.x);
           QCAD.state.entities.push({ id: QCAD.uid(), type: 'line', layer: layer, x1: a.x, y1: a.y, x2: pt.x, y2: pt.y });
           QCAD.state.rz = pt;
           QCAD.pushUndo();
@@ -1013,49 +1033,166 @@
   }
 
   // --- NUMPAD INPUT ---
+  function parseNum(s) {
+    return parseFloat(String(s || '').trim().replace(',', '.'));
+  }
+
   function openNumpad(title, initial, cb) {
     numpadCallback = cb;
+    var hasInit = initial != null && String(initial) !== '';
+    npReplaceOnFirstKey = hasInit;
     document.getElementById('npTitle').textContent = title;
-    document.getElementById('npInput').value = initial != null ? String(initial) : '';
+    document.getElementById('npInput').value = hasInit ? String(initial) : '';
     document.getElementById('numpad').classList.remove('hidden');
   }
 
+  function getActiveDirAng(base) {
+    var cur = QCAD.overlayState.cursorW;
+    if (cur && G.dist(base, cur) > 1e-3) {
+      var a = Math.atan2(cur.y - base.y, cur.x - base.x);
+      if (isFinite(a)) return a;
+    }
+    return isFinite(lastDirAng) ? lastDirAng : 0;
+  }
+
   function applyNumpadValue(val) {
-    val = String(val || '').trim();
+    var isRu = QCAD.state.lang === 'ru';
+    val = String(val || '').replace(/\s+/g, '');
     if (!val) return;
     if (numpadCallback) {
       var fn = numpadCallback;
       numpadCallback = null;
+      npReplaceOnFirstKey = false;
       fn(val);
       return;
     }
-    // Default drafting input (length / @dx,dy / <angle)
+    npReplaceOnFirstKey = false;
+
     var tool = QCAD.state.tool;
     var base = stepPts.length ? stepPts[stepPts.length - 1] : QCAD.state.rz;
+
+    // 1) Relative or absolute coordinates: @dx,dy or x,y (bypass snap!)
     if (val.indexOf(',') !== -1) {
       var rel = val[0] === '@';
       var parts = (rel ? val.slice(1) : val).split(',');
-      var vx = parseFloat(parts[0]), vy = parseFloat(parts[1]);
-      if (isFinite(vx) && isFinite(vy)) {
-        var target = rel ? { x: base.x + vx, y: base.y + vy } : { x: vx, y: vy };
-        handleToolClick(target);
+      if (parts.length === 2 && parts[0] !== '' && parts[1] !== '') {
+        var vx = parseFloat(parts[0]), vy = parseFloat(parts[1]);
+        if (isFinite(vx) && isFinite(vy)) {
+          var targetCoord = rel ? { x: base.x + vx, y: base.y + vy } : { x: vx, y: vy };
+          // For rect step 2 with @w,h use first corner
+          if (tool === 'rect' && stepPts.length === 1 && rel) {
+            targetCoord = { x: stepPts[0].x + vx, y: stepPts[0].y + vy };
+          }
+          handleToolClick(targetCoord, targetCoord);
+          QCAD.toast((rel ? '@' : '') + vx + ',' + vy);
+          return;
+        }
+      }
+      QCAD.toast(isRu ? 'Формат координат: @dx,dy или x,y' : 'Coord format: @dx,dy or x,y');
+      return;
+    }
+
+    // 2) Polar input: len<angle or <angle
+    if (val.indexOf('<') !== -1) {
+      var pParts = val.split('<');
+      var degVal = parseNum(pParts[1]);
+      if (!isFinite(degVal)) {
+        QCAD.toast(isRu ? 'Неверный угол' : 'Invalid angle');
+        return;
+      }
+      var radVal = degVal * Math.PI / 180;
+      lastDirAng = radVal;
+      if (pParts[0] === '' || pParts[0] === '@') {
+        QCAD.toast((isRu ? 'Угол задан: ' : 'Angle set: ') + degVal + '°');
+        return;
+      }
+      var pLen = parseNum(pParts[0]);
+      if (isFinite(pLen) && pLen !== 0) {
+        if ((tool === 'line' || tool === 'polyline') && stepPts.length >= 1) {
+          var tp = { x: base.x + pLen * Math.cos(radVal), y: base.y + pLen * Math.sin(radVal) };
+          handleToolClick(tp, tp);
+          QCAD.toast(pLen + ' mm < ' + degVal + '°');
+        } else if (tool === 'move' && stepPts.length === 1) {
+          var tm = { x: stepPts[0].x + pLen * Math.cos(radVal), y: stepPts[0].y + pLen * Math.sin(radVal) };
+          handleToolClick(tm, tm);
+        } else if (tool === 'rotate' && stepPts.length === 1) {
+          applyTransform(function (e) { return G.rotateEntity(e, stepPts[0], radVal); });
+          stepPts = []; clearOverlayDraft(); QCAD.renderBase(); QCAD.refreshUI();
+        } else {
+          QCAD.toast(isRu ? 'Сначала укажите 1-ю точку' : 'Pick 1st point first');
+        }
+        return;
       }
       return;
     }
-    var num = parseFloat(val);
-    if (!isFinite(num)) return;
-    if (tool === 'circle' && stepPts.length === 1) {
-      handleToolClick({ x: stepPts[0].x + num, y: stepPts[0].y });
-    } else if ((tool === 'line' || tool === 'polyline') && stepPts.length >= 1) {
-      var cur = QCAD.overlayState.cursorW || { x: base.x + 1, y: base.y };
-      var ang = Math.atan2(cur.y - base.y, cur.x - base.x);
-      handleToolClick({ x: base.x + num * Math.cos(ang), y: base.y + num * Math.sin(ang) });
+
+    // 3) Single numeric value (accepts dot or comma)
+    var num = parseNum(val);
+    if (!isFinite(num)) {
+      QCAD.toast(isRu ? 'Неверное число' : 'Invalid number');
+      return;
+    }
+    if (tool === 'circle') {
+      if (stepPts.length === 1 && num > 0) {
+        var cp = { x: stepPts[0].x + num, y: stepPts[0].y };
+        handleToolClick(cp, cp);
+        QCAD.toast('R = ' + num + ' mm');
+      } else {
+        QCAD.toast(isRu ? 'Сначала укажите центр круга' : 'Pick circle center first');
+      }
+    } else if (tool === 'line' || tool === 'polyline') {
+      if (stepPts.length >= 1) {
+        var ang = getActiveDirAng(base);
+        var lp = { x: base.x + num * Math.cos(ang), y: base.y + num * Math.sin(ang) };
+        handleToolClick(lp, lp);
+        QCAD.toast(num + ' mm');
+      } else {
+        QCAD.toast(isRu ? 'Сначала укажите 1-ю точку' : 'Pick 1st point first');
+      }
+    } else if (tool === 'move') {
+      if (stepPts.length === 1) {
+        var mAng = QCAD.state.opts.axisLock === 'x' ? 0 : (QCAD.state.opts.axisLock === 'y' ? Math.PI / 2 : getActiveDirAng(stepPts[0]));
+        var mp = { x: stepPts[0].x + num * Math.cos(mAng), y: stepPts[0].y + num * Math.sin(mAng) };
+        handleToolClick(mp, mp);
+        QCAD.toast(num + ' mm');
+      } else {
+        QCAD.toast(isRu ? 'Укажите базовую точку MV' : 'Pick Move base point first');
+      }
+    } else if (tool === 'rotate') {
+      if (stepPts.length === 1) {
+        applyTransform(function (e) { return G.rotateEntity(e, stepPts[0], num * Math.PI / 180); });
+        stepPts = []; clearOverlayDraft(); QCAD.renderBase(); QCAD.refreshUI();
+        QCAD.toast(num + '°');
+      } else {
+        QCAD.toast(isRu ? 'Укажите центр поворота RO' : 'Pick Rotate center first');
+      }
+    } else if (tool === 'rect') {
+      QCAD.toast(isRu ? 'Для RE введите @шир,выс' : 'For RE enter @w,h');
+    } else if (tool === 'dim' && stepPts.length === 2) {
+      var d0 = stepPts[0], d1 = stepPts[1];
+      var ddx = d1.x - d0.x, ddy = d1.y - d0.y, dl = Math.hypot(ddx, ddy) || 1;
+      var nx = -ddy / dl, ny = ddx / dl;
+      var dmMode = QCAD.state.opts.dimMode || 'aligned';
+      var offPt;
+      if (dmMode === 'horiz') offPt = { x: (d0.x + d1.x) / 2, y: Math.max(d0.y, d1.y) + num };
+      else if (dmMode === 'vert') offPt = { x: Math.max(d0.x, d1.x) + num, y: (d0.y + d1.y) / 2 };
+      else offPt = { x: d0.x + nx * num, y: d0.y + ny * num };
+      handleToolClick(offPt, offPt);
+      QCAD.toast(num + ' mm');
     } else if (tool === 'offset') {
-      QCAD.state.opts.offsetDist = Math.abs(num);
-      QCAD.refreshUI();
+      if (num > 0) {
+        QCAD.state.opts.offsetDist = Math.abs(num);
+        QCAD.scheduleSave();
+        QCAD.refreshUI();
+        QCAD.toast((isRu ? 'Офсет: ' : 'Offset: ') + Math.abs(num) + ' mm');
+      }
     } else if (tool === 'fillet') {
       QCAD.state.opts.filletRadius = Math.max(0, num);
+      QCAD.scheduleSave();
       QCAD.refreshUI();
+      QCAD.toast('R = ' + Math.max(0, num) + ' mm');
+    } else {
+      QCAD.toast(isRu ? 'Выберите инструмент с вводом числа' : 'Select a numeric tool first');
     }
   }
 
@@ -1066,6 +1203,9 @@
       fl = document.createElement('div');
       fl.id = 'toolFlyout';
       fl.className = 'tool-flyout hidden';
+      ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (evtName) {
+        fl.addEventListener(evtName, function (ev) { ev.stopPropagation(); });
+      });
       var vp = document.getElementById('viewport');
       if (vp) vp.appendChild(fl);
     }
@@ -1161,7 +1301,7 @@
       addLbl(QCAD.t('opts.dist') + ':');
       addVal(o.offsetDist + ' mm', function () {
         openNumpad(QCAD.t('opts.dist'), o.offsetDist, function (v) {
-          var n = parseFloat(v); if (n > 0) { o.offsetDist = n; QCAD.refreshUI(); }
+          var n = parseNum(v); if (n > 0) { o.offsetDist = n; QCAD.scheduleSave(); QCAD.refreshUI(); }
         });
       });
       addLbl(QCAD.t('opts.copies') + ':');
@@ -1173,7 +1313,7 @@
       addLbl(QCAD.t('opts.radius') + ':');
       addVal(o.filletRadius + ' mm', function () {
         openNumpad(QCAD.t('opts.radius'), o.filletRadius, function (v) {
-          var n = parseFloat(v); if (n >= 0) { o.filletRadius = n; QCAD.refreshUI(); }
+          var n = parseNum(v); if (n >= 0) { o.filletRadius = n; QCAD.scheduleSave(); QCAD.refreshUI(); }
         });
       });
     } else if (tool === 'dim') {
@@ -1221,22 +1361,28 @@
     } else if (tool === 'select' && QCAD.state.selected.length === 1) {
       var ent = QCAD.state.entities.find(function (e) { return e.id === QCAD.state.selected[0]; });
       if (ent && ent.type === 'line') {
+        var entIdL = ent.id;
         var len = G.dist({ x: ent.x1, y: ent.y1 }, { x: ent.x2, y: ent.y2 });
         var ang = Math.atan2(ent.y2 - ent.y1, ent.x2 - ent.x1) * 180 / Math.PI;
         addLbl(QCAD.t('opts.len') + ':');
         addVal(len.toFixed(1), function () {
           openNumpad(QCAD.t('opts.len'), len.toFixed(1), function (v) {
-            var nl = parseFloat(v);
+            var live = QCAD.state.entities.find(function (x) { return x.id === entIdL; });
+            if (!live || live.type !== 'line' || QCAD.isEntityLocked(live)) {
+              QCAD.toast(QCAD.state.lang === 'ru' ? 'Линия недоступна' : 'Line unavailable');
+              return;
+            }
+            var nl = parseNum(v);
             if (!(nl > 0)) return;
-            var rad = Math.atan2(ent.y2 - ent.y1, ent.x2 - ent.x1);
+            var rad = Math.atan2(live.y2 - live.y1, live.x2 - live.x1);
             if (o.editAnchor === 'start') {
-              ent.x2 = ent.x1 + nl * Math.cos(rad); ent.y2 = ent.y1 + nl * Math.sin(rad);
+              live.x2 = live.x1 + nl * Math.cos(rad); live.y2 = live.y1 + nl * Math.sin(rad);
             } else if (o.editAnchor === 'end') {
-              ent.x1 = ent.x2 - nl * Math.cos(rad); ent.y1 = ent.y2 - nl * Math.sin(rad);
+              live.x1 = live.x2 - nl * Math.cos(rad); live.y1 = live.y2 - nl * Math.sin(rad);
             } else {
-              var mx = (ent.x1 + ent.x2) / 2, my = (ent.y1 + ent.y2) / 2;
-              ent.x1 = mx - (nl / 2) * Math.cos(rad); ent.y1 = my - (nl / 2) * Math.sin(rad);
-              ent.x2 = mx + (nl / 2) * Math.cos(rad); ent.y2 = my + (nl / 2) * Math.sin(rad);
+              var mx = (live.x1 + live.x2) / 2, my = (live.y1 + live.y2) / 2;
+              live.x1 = mx - (nl / 2) * Math.cos(rad); live.y1 = my - (nl / 2) * Math.sin(rad);
+              live.x2 = mx + (nl / 2) * Math.cos(rad); live.y2 = my + (nl / 2) * Math.sin(rad);
             }
             QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI();
           });
@@ -1244,10 +1390,16 @@
         addLbl(QCAD.t('opts.ang') + ':');
         addVal(ang.toFixed(1) + '°', function () {
           openNumpad(QCAD.t('opts.ang'), ang.toFixed(1), function (v) {
-            var na = parseFloat(v);
+            var live = QCAD.state.entities.find(function (x) { return x.id === entIdL; });
+            if (!live || live.type !== 'line' || QCAD.isEntityLocked(live)) {
+              QCAD.toast(QCAD.state.lang === 'ru' ? 'Линия недоступна' : 'Line unavailable');
+              return;
+            }
+            var na = parseNum(v);
             if (!isFinite(na)) return;
+            var curLen = G.dist({ x: live.x1, y: live.y1 }, { x: live.x2, y: live.y2 });
             var rad = na * Math.PI / 180;
-            ent.x2 = ent.x1 + len * Math.cos(rad); ent.y2 = ent.y1 + len * Math.sin(rad);
+            live.x2 = live.x1 + curLen * Math.cos(rad); live.y2 = live.y1 + curLen * Math.sin(rad);
             QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI();
           });
         });
@@ -1256,10 +1408,16 @@
           addChip(QCAD.t('opts.' + key), o.editAnchor === ak, function () { o.editAnchor = ak; QCAD.refreshUI(); });
         });
       } else if (ent && ent.type === 'circle') {
+        var entIdC = ent.id;
         addLbl('R:');
         addVal(ent.r.toFixed(1), function () {
           openNumpad('R', ent.r.toFixed(1), function (v) {
-            var nr = parseFloat(v); if (nr > 0) { ent.r = nr; QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI(); }
+            var liveC = QCAD.state.entities.find(function (x) { return x.id === entIdC; });
+            if (!liveC || liveC.type !== 'circle' || QCAD.isEntityLocked(liveC)) {
+              QCAD.toast(QCAD.state.lang === 'ru' ? 'Круг недоступен' : 'Circle unavailable');
+              return;
+            }
+            var nr = parseNum(v); if (nr > 0) { liveC.r = nr; QCAD.pushUndo(); QCAD.renderBase(); QCAD.refreshUI(); }
           });
         });
         addLbl(QCAD.t('opts.diam') + ': ' + (ent.r * 2).toFixed(1));
@@ -1424,7 +1582,9 @@
         QCAD.state.layers = QCAD.defaultLayers();
         QCAD.state.activeLayer = '0';
         QCAD.state.rz = { x: 0, y: 0 };
+        resetToolState();
         QCAD.pushUndo();
+        QCAD.saveToStorage();
         QCAD.zoomFit();
         QCAD.refreshUI();
       });
@@ -1441,10 +1601,17 @@
       else resetToolState();
     };
     document.getElementById('btnNum').onclick = function () {
-      numpadCallback = null;
-      document.getElementById('npTitle').textContent = 'mm / @dx,dy';
-      document.getElementById('npInput').value = '';
-      document.getElementById('numpad').classList.toggle('hidden');
+      var np = document.getElementById('numpad');
+      var wasOpen = !np.classList.contains('hidden');
+      if (wasOpen && !numpadCallback) {
+        closeNumpad();
+      } else {
+        numpadCallback = null;
+        npReplaceOnFirstKey = false;
+        document.getElementById('npTitle').textContent = 'mm / @dx,dy / <deg';
+        document.getElementById('npInput').value = '';
+        np.classList.remove('hidden');
+      }
     };
     document.getElementById('btnRZ').onclick = function () {
       if (QCAD.overlayState.cursorW) {
@@ -1468,21 +1635,37 @@
       b.onclick = function () { document.getElementById(b.getAttribute('data-close')).classList.add('hidden'); };
     });
 
-    // Numpad buttons
-    document.getElementById('npClose').onclick = function () {
-      document.getElementById('numpad').classList.add('hidden');
-      numpadCallback = null;
-    };
+    // Stop floating panels & numpad from leaking pointer events to canvas/window listeners
+    ['numpad', 'panelLayers', 'panelSnaps', 'panelSettings', 'quickLeft'].forEach(function (pid) {
+      var pel = document.getElementById(pid);
+      if (!pel) return;
+      ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (evtName) {
+        pel.addEventListener(evtName, function (ev) { ev.stopPropagation(); });
+      });
+    });
+
+    // Numpad buttons (touch-action: manipulation + first-key replace)
+    document.getElementById('npClose').onclick = closeNumpad;
     document.querySelectorAll('#numpad .np-grid button').forEach(function (b) {
+      b.style.touchAction = 'manipulation';
       b.onclick = function () {
         var k = b.getAttribute('data-k');
         var inp = document.getElementById('npInput');
-        if (k === 'CLR') inp.value = '';
-        else if (k === 'BS') inp.value = inp.value.slice(0, -1);
-        else if (k === 'OK') {
+        if (k === 'CLR') {
+          inp.value = '';
+          npReplaceOnFirstKey = false;
+        } else if (k === 'BS') {
+          inp.value = inp.value.slice(0, -1);
+          npReplaceOnFirstKey = false;
+        } else if (k === 'OK') {
+          var v = inp.value;
           document.getElementById('numpad').classList.add('hidden');
-          applyNumpadValue(inp.value);
+          applyNumpadValue(v);
         } else {
+          if (npReplaceOnFirstKey) {
+            inp.value = '';
+            npReplaceOnFirstKey = false;
+          }
           inp.value += k;
         }
       };
@@ -1519,14 +1702,17 @@
 
     // Keyboard shortcuts (if external keyboard connected)
     window.addEventListener('keydown', function (e) {
+      var np = document.getElementById('numpad');
+      var npOpen = np && !np.classList.contains('hidden');
       if (e.key === 'Escape') {
-        if (QCAD.state.tool === 'polyline' && stepPts.length >= 2) finishPolyline(false);
+        if (npOpen) closeNumpad();
+        else if (QCAD.state.tool === 'polyline' && stepPts.length >= 2) finishPolyline(false);
         else resetToolState();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) QCAD.redo(); else QCAD.undo();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (QCAD.state.selected.length) deleteSelected();
+        if (!npOpen && QCAD.state.selected.length) deleteSelected();
       }
     });
   });
