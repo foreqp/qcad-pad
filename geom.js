@@ -356,11 +356,20 @@
       }
     }
 
-    // Intersections among nearby entities
+    // Intersections among closest nearby entities (capped to 16 for 120fps on large DXFs)
     if (snaps.inter && nearEnts.length >= 2) {
-      for (var aIdx = 0; aIdx < nearEnts.length; aIdx++) {
-        for (var bIdx = aIdx + 1; bIdx < nearEnts.length; bIdx++) {
-          var ips = G.intersectEntities(nearEnts[aIdx], nearEnts[bIdx]);
+      var closeEnts = [];
+      for (var ci = 0; ci < nearEnts.length; ci++) {
+        var cd = G.entityDist(nearEnts[ci], rawW);
+        if (cd <= tolW * 1.6) closeEnts.push({ e: nearEnts[ci], d: cd });
+      }
+      if (closeEnts.length > 16) {
+        closeEnts.sort(function (a, b) { return a.d - b.d; });
+        closeEnts.length = 16;
+      }
+      for (var aIdx = 0; aIdx < closeEnts.length; aIdx++) {
+        for (var bIdx = aIdx + 1; bIdx < closeEnts.length; bIdx++) {
+          var ips = G.intersectEntities(closeEnts[aIdx].e, closeEnts[bIdx].e);
           for (var ip = 0; ip < ips.length; ip++) consider(ips[ip], 'inter', 2);
         }
       }

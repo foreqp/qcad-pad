@@ -30,6 +30,20 @@
   var tapFingerCount = 0;
   var tapStartTime = 0;
   var tapMoved = false;
+  var pendingTouchClick = null;
+
+  function resetGestureAnchor() {
+    var pts = Array.from(pointers.values());
+    gestureStartScale = QCAD.state.view.scale;
+    gestureStartView = QCAD.clone(QCAD.state.view);
+    if (pts.length >= 2) {
+      gestureStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      gestureStartMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+    } else if (pts.length === 1) {
+      gestureStartDist = 0;
+      gestureStartMid = { x: pts[0].x, y: pts[0].y };
+    }
+  }
 
   function worldTol() {
     return (QCAD.state.settings.snapRad || 20) / QCAD.state.view.scale;
@@ -203,22 +217,20 @@
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
 
     if (pointers.size >= 2) {
-      // Enter pinch-zoom/pan immediately and cancel any half-started drag
+      // Enter pinch-zoom/pan immediately and cancel any half-started drag/tap
       gestureActive = true;
+      pendingTouchClick = null;
       draggingGrip = null;
       marqueeStart = null;
       liveOffsetDragged = false;
       liveTrimPreview = null;
       QCAD.overlayState.marquee = null;
       QCAD.overlayState.trimCut = null;
-      var pts = Array.from(pointers.values());
-      gestureStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      gestureStartScale = QCAD.state.view.scale;
-      gestureStartMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
-      gestureStartView = QCAD.clone(QCAD.state.view);
+      resetGestureAnchor();
       tapFingerCount = Math.max(tapFingerCount, pointers.size);
       if (!tapStartTime) tapStartTime = Date.now();
       tapMoved = false;
+      QCAD.renderOverlay();
       return;
     }
 
@@ -280,8 +292,12 @@
       return;
     }
 
-    // Standard point-click tools
-    handleToolClick(rawW);
+    // Standard point-click tools: defer finger touch to pointerup so 2-finger zoom never drops stray points
+    if (e.pointerType === 'touch') {
+      pendingTouchClick = { x: rawW.x, y: rawW.y };
+    } else {
+      handleToolClick(rawW);
+    }
   }
 
   function onPointerMove(e) {
@@ -388,7 +404,10 @@
     pointers.delete(e.pointerId);
 
     if (gestureActive) {
-      if (pointers.size === 0) {
+      if (pointers.size > 0) {
+        // Re-anchor remaining finger(s) so view never jumps on partial release
+        resetGestureAnchor();
+      } else {
         var dt = Date.now() - tapStartTime;
         if (!tapMoved && dt < 280) {
           if (tapFingerCount === 2) QCAD.undo();
@@ -398,6 +417,13 @@
         tapFingerCount = 0;
         tapStartTime = 0;
       }
+      return;
+    }
+
+    if (pendingTouchClick) {
+      var ptc = pendingTouchClick;
+      pendingTouchClick = null;
+      if (!tapMoved) handleToolClick(ptc);
       return;
     }
 

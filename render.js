@@ -163,7 +163,15 @@
     ctx.beginPath(); ctx.moveTo(o.x, 0); ctx.lineTo(o.x, vpH); ctx.stroke();
   }
 
+  var baseRafPending = false;
   QCAD.renderBase = function () {
+    if (baseRafPending) return;
+    baseRafPending = true;
+    requestAnimationFrame(drawBaseNow);
+  };
+
+  function drawBaseNow() {
+    baseRafPending = false;
     if (!bCtx) return;
     bCtx.save();
     bCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -171,12 +179,21 @@
 
     drawGrid(bCtx);
 
+    // Viewport bounds for fast culling on large DXF plans
+    var vTL = QCAD.s2w(0, 0), vBR = QCAD.s2w(vpW, vpH);
+    var pad = 20 / Math.max(0.0001, QCAD.state.view.scale);
+    var vMinX = vTL.x - pad, vMaxX = vBR.x + pad;
+    var vMinY = vBR.y - pad, vMaxY = vTL.y + pad;
+
     var ents = QCAD.state.entities;
     var sel = QCAD.state.selected;
+    var selSet = sel.length ? new Set(sel) : null;
     for (var i = 0; i < ents.length; i++) {
       var e = ents[i];
       if (!QCAD.isEntityVisible(e)) continue;
-      var isSel = sel.indexOf(e.id) !== -1;
+      var bb = G.entityBBox(e);
+      if (bb.maxX < vMinX || bb.minX > vMaxX || bb.maxY < vMinY || bb.minY > vMaxY) continue;
+      var isSel = selSet ? selSet.has(e.id) : false;
       drawEntity(bCtx, e, isSel ? '#38bdf8' : null, isSel ? 2.2 : 1.25, false);
     }
 
@@ -208,7 +225,7 @@
     bCtx.stroke();
 
     bCtx.restore();
-  };
+  }
 
   var rafPending = false;
   QCAD.renderOverlay = function () {
